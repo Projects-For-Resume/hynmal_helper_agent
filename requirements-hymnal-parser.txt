@@ -1,0 +1,5 @@
+# PDF parsing for Open Hymnal metadata (parse_hymnal_pdf.py)
+pdfplumber>=0.11.0
+# JSONL ingest into Chroma (ingest_hymnal_jsonl.py)
+chromadb
+python-dotenv
