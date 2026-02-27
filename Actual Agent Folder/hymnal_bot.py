@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
+import os
 from pathlib import Path
 from time import time
 from typing import Any, Dict, List, cast
 
+import chromadb
 import gradio as gr
+from chromadb.utils.embedding_functions import OpenAIEmbeddingFunction
 from dotenv import load_dotenv
 from openai import Client
 
@@ -27,15 +31,20 @@ LOG_DIR = BASE_DIR / "log conversations"
 
 CHROMA_DIR = str((ROOT_DIR / "chroma_db_hymnal").resolve())
 CHROMA_COLLECTION = "hymns"
+CHROMA_JSONL_PATH = ROOT_DIR / "open_hymnal_index_for_chroma.jsonl"
 MODEL_NAME = "gpt-5-nano"
 SNIPPET_COUNT = 5
+EMBED_MODEL = "text-embedding-3-small"
 
 load_dotenv(ROOT_DIR / ".env")
 load_dotenv()
+if not os.getenv("CHROMA_OPENAI_API_KEY") and os.getenv("OPENAI_API_KEY"):
+    os.environ["CHROMA_OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
 client = Client()
 
 # One active log file per Gradio session.
 SESSION_LOG_FILES: dict[str, Path] = {}
+COLLECTION_READY = False
 
 
 # ----------------- Prompt / Role helpers -----------------
@@ -131,7 +140,71 @@ def append_conversation_markdown(
 
 # ----------------- Chat / RAG logic -----------------
 
+
+def _sanitize_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in metadata.items():
+        if value is None:
+            continue
+        if isinstance(value, list):
+            if not value:
+                continue
+            out[key] = "; ".join(str(item) for item in value)
+            continue
+        out[key] = value
+    return out
+
+
+def ensure_hymns_collection() -> None:
+    global COLLECTION_READY
+    if COLLECTION_READY:
+        return
+
+    client_db = chromadb.PersistentClient(path=CHROMA_DIR)
+    try:
+        existing = client_db.get_collection(name=CHROMA_COLLECTION)
+        if existing.count() > 0:
+            COLLECTION_READY = True
+            return
+    except Exception:
+        pass
+
+    if not CHROMA_JSONL_PATH.exists():
+        raise RuntimeError(f"Missing JSONL source file: {CHROMA_JSONL_PATH}")
+
+    collection = client_db.get_or_create_collection(
+        name=CHROMA_COLLECTION,
+        embedding_function=OpenAIEmbeddingFunction(model_name=EMBED_MODEL),
+    )
+    if collection.count() > 0:
+        COLLECTION_READY = True
+        return
+
+    ids: list[str] = []
+    docs: list[str] = []
+    metas: list[dict[str, Any]] = []
+    batch_size = 200
+
+    with CHROMA_JSONL_PATH.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            ids.append(str(row["id"]))
+            docs.append(str(row["document"]))
+            metas.append(_sanitize_metadata(dict(row["metadata"])))
+            if len(ids) >= batch_size:
+                collection.add(ids=ids, documents=docs, metadatas=metas)
+                ids, docs, metas = [], [], []
+
+    if ids:
+        collection.add(ids=ids, documents=docs, metadatas=metas)
+
+    COLLECTION_READY = True
+
 def answer_question(message: str, history: List[Dict], request: gr.Request):
+    ensure_hymns_collection()
     snippets = get_snippets(
         chroma_dir=CHROMA_DIR,
         collection=CHROMA_COLLECTION,
